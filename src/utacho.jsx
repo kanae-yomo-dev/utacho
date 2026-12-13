@@ -154,7 +154,7 @@ const getSavedTheme = () => {
 
 const TAGS = ["練習中", "張り上げ", "歌い上げ"];
 const STORAGE_KEY = "karaoke-repertoire";
-const APP_VERSION = "2026-11-01c"; // 設定モーダルに表示。どのビルドが動いているかの確認用にデプロイごとに更新する
+const APP_VERSION = "2026-12-13a"; // 設定モーダルに表示。どのビルドが動いているかの確認用にデプロイごとに更新する
 
 // Claude Artifacts では window.storage、通常のブラウザ(PWA)では localStorage を使う
 const storage =
@@ -442,6 +442,31 @@ async function recGetBlob(id) {
   });
 }
 
+// 再生・書き出し用の1chコピーは blobs ストアに「<テイクid>#mono」で置く(元の録音とは別に持つ)
+const monoCopyKey = (id) => `${id}#mono`;
+
+// 変換結果をテイクに記録する。mono が null なら「元の録音のまま両耳に聞こえる(変換不要)」だけを記録する。
+// テイクが削除済みなら何もしない(同じトランザクション内で確かめるので、削除と行き違ってもコピーが残らない)。
+// 記録できたら true、テイクが無ければ false を返す。
+async function recSavePlayback(id, mono) {
+  const db = await openRecDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(["takes", "blobs"], "readwrite");
+    const takes = tx.objectStore("takes");
+    const req = takes.get(id);
+    let saved = false;
+    req.onsuccess = () => {
+      if (!req.result) return;
+      takes.put({ ...req.result, playback: mono ? "mono" : "original" });
+      if (mono) tx.objectStore("blobs").put({ id: monoCopyKey(id), blob: mono });
+      saved = true;
+    };
+    tx.oncomplete = () => { db.close(); resolve(saved); };
+    tx.onerror = () => { db.close(); reject(tx.error); };
+    tx.onabort = () => { db.close(); reject(tx.error); }; // 容量不足はerrorを出さずabortだけになる
+  });
+}
+
 async function recDeleteIds(ids) {
   if (ids.length === 0) return;
   const db = await openRecDB();
@@ -450,6 +475,7 @@ async function recDeleteIds(ids) {
     ids.forEach((id) => {
       tx.objectStore("takes").delete(id);
       tx.objectStore("blobs").delete(id);
+      tx.objectStore("blobs").delete(monoCopyKey(id));
     });
     tx.oncomplete = () => { db.close(); resolve(); };
     tx.onerror = () => { db.close(); reject(tx.error); };
@@ -510,14 +536,42 @@ function encodeMonoWav(buffer) {
   return new Blob(parts, { type: "audio/wav" });
 }
 
-async function prepareMonoPlaybackBlob(blob) {
+// 録音を復号してチャンネル数を確かめ、2ch以上なら1chのWAVを作る。
+// 戻り値: { checked: 復号できたか, mono: 1chのWAV(元が1chなら null) }。復号できない環境では checked=false。
+async function decodeToMonoCopy(blob) {
   const OfflineContext = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-  if (!OfflineContext) return blob;
+  if (!OfflineContext) return { checked: false, mono: null };
   // 音声出力には接続しない。変換を終えてから通常のAudio要素で再生することで、
   // スリープ中の再生がAudioContextの停止に巻き込まれないようにする。
   const decoder = new OfflineContext(1, 1, 48000);
   const decoded = await decoder.decodeAudioData(await blob.arrayBuffer());
-  return decoded.numberOfChannels === 1 ? blob : encodeMonoWav(decoded);
+  return { checked: true, mono: decoded.numberOfChannels === 1 ? null : encodeMonoWav(decoded) };
+}
+
+// 再生・書き出しに使う音声を返す(見つからなければ null)。
+// 変換(復号→1ch化)はテイクごとに最初の1回だけ行い、結果をIndexedDBに残す。2回目からは保存済みのコピーを読むだけ。
+// loads は読み込み中のPromise(同じテイクの変換を重ねない)、onSaved(id, playback) は記録できたときの通知。
+function loadTakePlayback(t, loads, onSaved) {
+  if (loads.has(t.id)) return loads.get(t.id);
+  const load = (async () => {
+    if (t.playback !== "original") {
+      const copy = await recGetBlob(monoCopyKey(t.id));
+      if (copy) return copy;
+    }
+    const original = await recGetBlob(t.id);
+    if (!original || t.playback === "original") return original;
+    const { checked, mono } = await decodeToMonoCopy(original);
+    if (!checked) return original; // 変換できない環境は元の音声で再生する
+    try {
+      if (await recSavePlayback(t.id, mono)) onSaved(t.id, mono ? "mono" : "original");
+    } catch (e) {
+      // 保存できなくても(容量不足など)今回の再生は続ける。次回また変換する
+    }
+    return mono || original;
+  })();
+  loads.set(t.id, load);
+  load.then(() => loads.delete(t.id), () => loads.delete(t.id));
+  return load;
 }
 
 function nextTakeForPlayback(take, takes, continuous, repeat) {
@@ -641,6 +695,7 @@ export default function KaraokeApp() {
   const audioRef = useRef(null); // {audio, url} 通常の音声要素を使い回す
   const preparedTakeRef = useRef(null); // {id, blob} 現在の曲の再生用コピー
   const nextPreparedTakeRef = useRef(null); // {id, blob} 再生中に準備する次の1件
+  const playbackLoadsRef = useRef(new Map()); // テイクid → 読み込み・変換中のPromise(同じテイクの変換を重ねない)
   const playRequestRef = useRef(0); // 停止・曲変更後に古い準備処理が再生を始めるのを防ぐ
   const playingTakeRef = useRef(null); // 再生中テイク(連続再生の次テイク決定用)
   const playingFromListRef = useRef(false); // 録音タブ発の再生か(true=連続/リピート適用。編集シート発は1本で停止)
@@ -1334,7 +1389,10 @@ export default function KaraokeApp() {
           if (key === "") setAssignTake(meta.id); // クイック録音は保存後に曲選択を開く
         } catch (err) {
           setRecError("録音の保存に失敗しました");
+          return;
         }
+        // 聴き返す前に、再生用の1chコピーを裏で作っておく(失敗しても再生時にもう一度試す)
+        loadPlaybackBlob(meta).catch(() => {});
       };
       // スリープや電話などで途中で止まっても、それまでの分を保存する
       const onInterrupted = () => {
@@ -1362,6 +1420,12 @@ export default function KaraokeApp() {
     const r = recRef.current;
     if (r && r.recorder.state !== "inactive") r.recorder.stop();
   };
+
+  // 再生・書き出しに使う音声を返す(見つからなければ null)。変換結果は録音一覧の表示にも反映する
+  const loadPlaybackBlob = (t) =>
+    loadTakePlayback(t, playbackLoadsRef.current, (id, playback) =>
+      setRecMeta((m) => m.map((x) => (x.id === id ? { ...x, playback } : x)))
+    );
 
   const playTake = async (t, { restart = false, fromList = false } = {}) => {
     if (!restart && (playingId === t.id || preparingTakeId === t.id)) {
@@ -1394,14 +1458,12 @@ export default function KaraokeApp() {
       }
       if (!blob) {
         preparedTakeRef.current = null;
-        const original = await recGetBlob(t.id);
+        blob = await loadPlaybackBlob(t);
         if (request !== playRequestRef.current) return;
-        if (!original) {
+        if (!blob) {
           setRecError("録音データが見つかりませんでした");
           return;
         }
-        blob = await prepareMonoPlaybackBlob(original);
-        if (request !== playRequestRef.current) return;
         preparedTakeRef.current = { id: t.id, blob };
       }
       if (cur.url) URL.revokeObjectURL(cur.url);
@@ -1495,10 +1557,8 @@ export default function KaraokeApp() {
     let cancelled = false;
     (async () => {
       try {
-        const original = await recGetBlob(next.id);
-        if (!original || cancelled || request !== playRequestRef.current) return;
-        const blob = await prepareMonoPlaybackBlob(original);
-        if (!cancelled && request === playRequestRef.current) {
+        const blob = await loadPlaybackBlob(next);
+        if (blob && !cancelled && request === playRequestRef.current) {
           nextPreparedTakeRef.current = { id: next.id, blob };
         }
       } catch (error) {
@@ -1576,16 +1636,16 @@ export default function KaraokeApp() {
   // 録音1本を端末のファイルとして書き出す(iOSは共有シート→「ファイルに保存」。非対応環境はダウンロード)
   const exportTake = async (t) => {
     try {
-      const raw = await recGetBlob(t.id);
-      if (!raw) {
+      // 片側だけに音が入ったステレオ録音は、再生と同じ1chのWAVを書き出す(変換済みならそれを使う。元の録音は変更しない)
+      let blob = null;
+      try { blob = await loadPlaybackBlob(t); } catch (e) { blob = await recGetBlob(t.id); }
+      if (!blob) {
         setRecError("録音の音声が見つかりませんでした。");
         return;
       }
-      // 片側だけに音が入ったステレオ録音は、再生と同じ変換で1chのWAVにしてから書き出す(元の録音は変更しない)
-      let blob = raw;
-      try { blob = await prepareMonoPlaybackBlob(raw); } catch (e) { blob = raw; }
-      const mime = blob === raw ? (t.mimeType || raw.type || "") : "audio/wav";
-      const ext = blob !== raw ? "wav" : /mp4|aac|m4a/.test(mime) ? "m4a" : /ogg/.test(mime) ? "ogg" : "webm";
+      const isWav = blob.type === "audio/wav";
+      const mime = isWav ? "audio/wav" : (t.mimeType || blob.type || "");
+      const ext = isWav ? "wav" : /mp4|aac|m4a/.test(mime) ? "m4a" : /ogg/.test(mime) ? "ogg" : "webm";
       const safe = (x) => String(x || "").replace(/[\\/:*?"<>|]/g, "_").trim();
       const d = new Date(t.createdAt || Date.now());
       const pad = (n) => String(n).padStart(2, "0");
