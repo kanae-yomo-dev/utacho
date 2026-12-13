@@ -154,7 +154,7 @@ const getSavedTheme = () => {
 
 const TAGS = ["練習中", "張り上げ", "歌い上げ"];
 const STORAGE_KEY = "karaoke-repertoire";
-const APP_VERSION = "2026-12-13a"; // 設定モーダルに表示。どのビルドが動いているかの確認用にデプロイごとに更新する
+const APP_VERSION = "2026-12-13c"; // 設定モーダルに表示。どのビルドが動いているかの確認用にデプロイごとに更新する
 
 // Claude Artifacts では window.storage、通常のブラウザ(PWA)では localStorage を使う
 const storage =
@@ -582,6 +582,53 @@ function nextTakeForPlayback(take, takes, continuous, repeat) {
   return takes[index + 1] || (repeat ? takes[0] : null);
 }
 
+// ---- ランダム再生の順番 ----
+// 順番は「今の周回」ids(全テイクを1回ずつ)と「次の周回」nextCycle(リピートで必要になってから作る)の2つ。
+// 先読みと曲の終わりで同じ曲を選ぶため、一度作った順番は呼び出し側(ref)に残して使い回す。
+const emptyShuffle = () => ({ ids: [], nextCycle: null });
+
+// ids を混ぜた新しい配列。first があれば先頭に置く。avoidFirst が先頭に来たら入れ替える(周回の境目で同じ曲が続かないように)
+function shuffleIds(ids, { first = null, avoidFirst = null } = {}) {
+  const head = first && ids.includes(first) ? [first] : [];
+  const rest = ids.filter((id) => id !== first);
+  for (let i = rest.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [rest[i], rest[j]] = [rest[j], rest[i]];
+  }
+  if (!head.length && avoidFirst && rest.length > 1 && rest[0] === avoidFirst) [rest[0], rest[1]] = [rest[1], rest[0]];
+  return [...head, ...rest];
+}
+
+// ランダム再生で currentId の次に流すテイクid(なければ null)。liveIds は今ある全テイク(削除済みは飛ばす)。
+// currentId が順番に無ければ(ランダムを入れた直後・一覧から選んだ直後)、currentId を先頭に順番を作り直す。
+// commit=true は実際に次へ進むとき。次の周回に入るなら順番を入れ替える(先読みは false で呼ぶ)。
+function shuffleNextId(order, liveIds, currentId, repeat, commit) {
+  const live = new Set(liveIds);
+  if (!order.ids.includes(currentId)) {
+    order.ids = shuffleIds(liveIds, { first: currentId });
+    order.nextCycle = null;
+  }
+  const rest = order.ids.slice(order.ids.indexOf(currentId) + 1).find((id) => live.has(id));
+  if (rest) return rest;
+  if (!repeat) return null;
+  if (!order.nextCycle) order.nextCycle = shuffleIds(liveIds, { avoidFirst: currentId });
+  const first = order.nextCycle.find((id) => live.has(id)) || null;
+  if (first && commit) {
+    order.ids = order.nextCycle;
+    order.nextCycle = null;
+  }
+  return first;
+}
+
+// ランダム再生で currentId の前に流したテイクid(周回の先頭なら null)
+function shufflePrevId(order, liveIds, currentId) {
+  const live = new Set(liveIds);
+  for (let k = order.ids.indexOf(currentId) - 1; k >= 0; k--) {
+    if (live.has(order.ids[k])) return order.ids[k];
+  }
+  return null;
+}
+
 const fmtRecTime = (sec) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
 const fmtRecDate = (ts) => {
   const d = new Date(ts);
@@ -683,6 +730,7 @@ export default function KaraokeApp() {
   const [assignQuery, setAssignQuery] = useState(""); // 曲選択モーダル内の検索
   const [recContinuous, setRecContinuous] = useState(true); // 連続再生(終わったら次のテイクへ)
   const [recRepeat, setRecRepeat] = useState(false); // リピート(連続ONなら全体ループ、OFFなら1本ループ)
+  const [recShuffle, setRecShuffle] = useState(false); // ランダム(連続再生の順番をランダムにする)
   const [confirmTake, setConfirmTake] = useState(null); // テイク削除の2段階確認
   const [artistSearch, setArtistSearch] = useState(null); // null | "loading" | {results} | {error}
   const [newTag, setNewTag] = useState(null); // null=非表示 / 文字列=タグ追加入力中
@@ -699,7 +747,10 @@ export default function KaraokeApp() {
   const playRequestRef = useRef(0); // 停止・曲変更後に古い準備処理が再生を始めるのを防ぐ
   const playingTakeRef = useRef(null); // 再生中テイク(連続再生の次テイク決定用)
   const playingFromListRef = useRef(false); // 録音タブ発の再生か(true=連続/リピート適用。編集シート発は1本で停止)
+  const shuffleRef = useRef(emptyShuffle()); // ランダム再生の順番(先読みと曲の終わりで同じ曲を選ぶために残す)
   const onTakeEndedRef = useRef(null); // 再生終了時の挙動(毎レンダー更新して最新のソート順・モードを参照)
+  const lastPlayPosRef = useRef(0); // 直前に見た再生位置(秒)。loop で曲の頭に戻った瞬間を見つけるのに使う
+  const mediaActionsRef = useRef(null); // ロック画面の操作から呼ぶ処理(毎レンダー更新)
   const sheetStartRef = useRef(null); // スワイプ開始Y座標
 
   const buildMarkdown = () => {
@@ -869,6 +920,7 @@ export default function KaraokeApp() {
     if (!cur) return;
     cur.audio.onended = null;
     cur.audio.ontimeupdate = null;
+    cur.audio.onseeking = null;
     cur.audio.pause();
     if (cur.url) URL.revokeObjectURL(cur.url);
     audioRef.current = null;
@@ -1155,11 +1207,13 @@ export default function KaraokeApp() {
     const cur = audioRef.current;
     if (cur) {
       if (!cur.audio.paused) cur.audio.pause();
+      cur.audio.loop = false;
       if (cur.url) URL.revokeObjectURL(cur.url);
       cur.url = null;
       // Audio要素自体は破棄しない: ユーザー操作で有効化済みの要素を使い回すことで
-      // iOSでもonendedからの連続再生(src差し替え)が許可される
+      // iOSでも連続再生(src差し替え)が許可される
     }
+    lastPlayPosRef.current = 0;
     playingTakeRef.current = null;
     playingFromListRef.current = false;
     setPlayingId(null);
@@ -1441,11 +1495,25 @@ export default function KaraokeApp() {
       if (!cur) {
         const audio = new Audio();
         cur = { audio, url: null };
-        // 秒単位に丸めてstateが変わった時だけ再レンダーさせる
-        audio.ontimeupdate = () => setPlayPos(Math.floor(audio.currentTime));
+        // 連続再生中は要素を loop にしておき、最後まで「終わった」状態にしない。
+        // iOS 17.2以降は曲が最後まで終わると、画面が消えている間は次の音声を play() しても鳴らないため
+        // (WebKit bug 267606)。代わりに、loop で曲の頭へ戻った瞬間(再生位置が0.5秒以上さかのぼった)に次の曲へ切り替える。
+        // 自分のシークは seekTo が先に lastPlayPosRef を書き換えるので、曲の頭へ戻ったとは見なさない。
+        const checkWrap = () => {
+          const before = lastPlayPosRef.current;
+          lastPlayPosRef.current = audio.currentTime;
+          if (!audio.loop || audio.currentTime + 0.5 >= before) return;
+          const h = onTakeEndedRef.current;
+          if (h) h(true);
+        };
+        audio.ontimeupdate = () => {
+          setPlayPos(Math.floor(audio.currentTime)); // 秒単位に丸めてstateが変わった時だけ再レンダーさせる
+          checkWrap();
+        };
+        audio.onseeking = checkWrap; // loop で頭へ戻るときはシークの扱いになる(timeupdate は保険)
         audio.onended = () => {
           const h = onTakeEndedRef.current;
-          if (h) h();
+          if (h) h(false);
           else stopPlayback();
         };
         audioRef.current = cur;
@@ -1468,11 +1536,15 @@ export default function KaraokeApp() {
       }
       if (cur.url) URL.revokeObjectURL(cur.url);
       cur.url = URL.createObjectURL(blob);
+      cur.audio.loop = false; // 続ける曲があるかは再生が始まってから決めて loop を付ける
+      lastPlayPosRef.current = 0;
       cur.audio.src = cur.url;
       await cur.audio.play();
       if (request !== playRequestRef.current) return;
       playingTakeRef.current = t;
       playingFromListRef.current = fromList;
+      // 続ける曲があれば loop を付ける(画面が消えていても再描画を待たずに付くように。設定の変更には先読みの effect が追随する)
+      cur.audio.loop = Boolean(fromList && pickNextTake(t, false));
       setPlayingId(t.id);
       setPlayPaused(false);
       setPlayPos(0);
@@ -1487,10 +1559,12 @@ export default function KaraokeApp() {
   const seekTo = (sec) => {
     const cur = audioRef.current;
     if (!cur || !playingId) return;
+    lastPlayPosRef.current = sec; // 自分で戻したのを「曲の頭へ戻った」と取り違えないよう先に書き換える
     try {
       cur.audio.currentTime = sec;
     } catch (e) {
       /* メタデータ未ロード等でシーク不可なら無視 */
+      lastPlayPosRef.current = cur.audio.currentTime;
     }
     setPlayPos(Math.floor(sec));
   };
@@ -1541,12 +1615,21 @@ export default function KaraokeApp() {
     return arr.sort(cmp || ((a, b) => b.createdAt - a.createdAt));
   }, [recMeta, songs, recSort]);
 
-  // 次の録音を再生中に準備する。終了イベント内ではIndexedDBや変換を待たずにplay()する。
+  // 連続再生で current の次に流すテイク(なければ null)。先読みと曲の終わりの両方がこれで選ぶ。
+  // commit=true は実際に次へ進むとき(ランダムの周回を進める)。先読みは false。
+  const pickNextTake = (current, commit) => {
+    if (!current) return null;
+    if (!recShuffle || !recContinuous) return nextTakeForPlayback(current, sortedAllTakes, recContinuous, recRepeat);
+    const id = shuffleNextId(shuffleRef.current, sortedAllTakes.map((x) => x.id), current.id, recRepeat, commit);
+    return (id && sortedAllTakes.find((x) => x.id === id)) || null;
+  };
+
+  // 次の録音を再生中に準備する。曲の切り替え時にはIndexedDBや変換を待たずにplay()する。
   useEffect(() => {
     const current = sortedAllTakes.find((t) => t.id === playingId);
-    const next = playingFromListRef.current
-      ? nextTakeForPlayback(current, sortedAllTakes, recContinuous, recRepeat)
-      : null;
+    const next = playingFromListRef.current ? pickNextTake(current, false) : null;
+    // 次に流す曲があるあいだは loop を付けて曲を終わらせない(頭へ戻った瞬間に切り替える。次も同じ曲ならそのまま繰り返す)
+    if (audioRef.current) audioRef.current.audio.loop = Boolean(next);
     if (!next || next.id === playingId) {
       nextPreparedTakeRef.current = null;
       return;
@@ -1566,17 +1649,19 @@ export default function KaraokeApp() {
       }
     })();
     return () => { cancelled = true; };
-  }, [playingId, sortedAllTakes, recContinuous, recRepeat]);
+  }, [playingId, sortedAllTakes, recContinuous, recRepeat, recShuffle]);
 
-  // 再生終了時の挙動。毎レンダー上書きすることで最新のソート順・連続/リピート設定を参照する
+  // 曲の終わり(wrapped=true は loop で曲の頭へ戻った瞬間、false は ended)の挙動。
+  // 毎レンダー上書きすることで最新のソート順・連続/リピート/ランダム設定を参照する
   useEffect(() => {
-    onTakeEndedRef.current = () => {
+    onTakeEndedRef.current = (wrapped) => {
       const t = playingTakeRef.current;
       if (!t || !playingFromListRef.current) {
         stopPlayback(); // 編集シート発の再生は従来どおり1本で停止
         return;
       }
-      const next = nextTakeForPlayback(t, sortedAllTakes, recContinuous, recRepeat);
+      const next = pickNextTake(t, true);
+      if (next && wrapped && next.id === t.id) return; // 1本のリピートは loop のまま頭から続ける
       if (next) {
         playTake(next, { restart: true, fromList: true });
         return;
@@ -1585,14 +1670,75 @@ export default function KaraokeApp() {
     };
   });
 
-  // 一覧の前後のテイクを再生(端はループ)
+  // 一覧の前後のテイクを再生(端はループ)。
+  // ランダムONならランダムの順で進む・戻る(⏭は周回の最後でも混ぜ直して続ける。⏮は周回の先頭なら今の曲を頭から)
   const playNeighbor = (dir) => {
     const t = playingTakeRef.current;
     if (!t || sortedAllTakes.length === 0) return;
+    if (recShuffle) {
+      const liveIds = sortedAllTakes.map((x) => x.id);
+      const id = dir > 0
+        ? shuffleNextId(shuffleRef.current, liveIds, t.id, true, true)
+        : shufflePrevId(shuffleRef.current, liveIds, t.id) || t.id;
+      const target = sortedAllTakes.find((x) => x.id === id);
+      if (target) playTake(target, { restart: true, fromList: true });
+      return;
+    }
     const i = sortedAllTakes.findIndex((x) => x.id === t.id);
     if (i < 0) return;
     playTake(sortedAllTakes[(i + dir + sortedAllTakes.length) % sortedAllTakes.length], { restart: true, fromList: true });
   };
+
+  // ---- ロック画面・コントロールセンター(Media Session) ----
+  // 曲名と ⏮⏯⏭ を出し、画面が消えていても前後のテイクへ移れるようにする。対応していない環境では何もしない
+  useEffect(() => {
+    mediaActionsRef.current = {
+      play: () => { if (audioRef.current?.audio.paused) togglePause(); },
+      pause: () => { if (audioRef.current && !audioRef.current.audio.paused) togglePause(); },
+      previoustrack: () => playNeighbor(-1),
+      nexttrack: () => playNeighbor(1),
+      stop: () => stopPlayback(),
+    };
+  });
+  useEffect(() => {
+    const ms = typeof navigator !== "undefined" ? navigator.mediaSession : null;
+    if (!ms) return undefined;
+    const actions = ["play", "pause", "previoustrack", "nexttrack", "stop"];
+    actions.forEach((action) => {
+      try {
+        ms.setActionHandler(action, () => mediaActionsRef.current?.[action]());
+      } catch (e) {
+        // 未対応の操作は登録しない
+      }
+    });
+    return () => actions.forEach((action) => {
+      try { ms.setActionHandler(action, null); } catch (e) { /* 未対応 */ }
+    });
+  }, []);
+  useEffect(() => {
+    const ms = typeof navigator !== "undefined" ? navigator.mediaSession : null;
+    if (!ms) return;
+    const t = playingId ? sortedAllTakes.find((x) => x.id === playingId) : null;
+    try {
+      if (t) {
+        if (window.MediaMetadata) {
+          ms.metadata = new window.MediaMetadata({
+            title: t.title,
+            artist: t.artist || "",
+            album: `歌帳の録音 ${fmtRecDate(t.createdAt)}`,
+            artwork: [{ src: "./icon-512.png", sizes: "512x512", type: "image/png" }],
+          });
+        }
+        ms.playbackState = playPaused ? "paused" : "playing";
+      } else if (!preparingTakeId) {
+        // 曲の切り替え中(準備中)は消さない(ロック画面の表示がちらつかないように)
+        ms.metadata = null;
+        ms.playbackState = "none";
+      }
+    } catch (e) {
+      // 表示できなくても再生は続ける
+    }
+  }, [playingId, preparingTakeId, playPaused, sortedAllTakes]);
 
   // ---- 次歌う曲リスト(キュー) ----
   const saveQueue = (next) => {
@@ -2168,6 +2314,12 @@ export default function KaraokeApp() {
                 {[
                   { on: recContinuous, set: setRecContinuous, label: "連続再生", hint: "再生が終わったら次のテイクへ" },
                   { on: recRepeat, set: setRecRepeat, label: "リピート", hint: "連続ONなら全体をループ、OFFなら1本をループ" },
+                  {
+                    on: recShuffle,
+                    set: (v) => { shuffleRef.current = emptyShuffle(); setRecShuffle(v); },
+                    label: "ランダム",
+                    hint: "連続再生をランダムな順にする(全部を1回ずつ流す。リピートONなら混ぜ直して続ける)",
+                  },
                 ].map((tg) => (
                   <button
                     key={tg.label}
@@ -2194,7 +2346,10 @@ export default function KaraokeApp() {
                 return (
                   <div key={t.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 0", borderBottom: `1px solid ${C.line}` }}>
                     <button
-                      onClick={() => playTake(t, { fromList: true })}
+                      onClick={() => {
+                        shuffleRef.current = emptyShuffle(); // ランダムONなら、選んだテイクから新しい順番で流す
+                        playTake(t, { fromList: true });
+                      }}
                       aria-label={on ? "停止" : "再生"}
                       style={{
                         width: 42, height: 42, borderRadius: 999, flexShrink: 0, cursor: "pointer",
