@@ -154,7 +154,7 @@ const getSavedTheme = () => {
 
 const TAGS = ["練習中", "張り上げ", "歌い上げ"];
 const STORAGE_KEY = "karaoke-repertoire";
-const APP_VERSION = "2026-12-13c"; // 設定モーダルに表示。どのビルドが動いているかの確認用にデプロイごとに更新する
+const APP_VERSION = "2026-12-14a"; // 設定モーダルに表示。どのビルドが動いているかの確認用にデプロイごとに更新する
 
 // Claude Artifacts では window.storage、通常のブラウザ(PWA)では localStorage を使う
 const storage =
@@ -629,6 +629,55 @@ function shufflePrevId(order, liveIds, currentId) {
   return null;
 }
 
+// 押した瞬間にボタンの色を変える(タップが届いたことを見せる)。iOSのSafariはCSSの :active が付かないことがあるため、
+// 指が触れたボタンに data-pressed を付け、離したら外す(色は <style> の button[data-pressed])。戻り値は後片付け
+function installPressFeedback(doc) {
+  let pressed = null;
+  const release = () => {
+    if (pressed) pressed.removeAttribute("data-pressed");
+    pressed = null;
+  };
+  const press = (e) => {
+    release();
+    const b = e.target && typeof e.target.closest === "function" ? e.target.closest("button") : null;
+    if (!b || b.disabled) return;
+    b.setAttribute("data-pressed", "");
+    pressed = b;
+  };
+  const opts = { capture: true, passive: true };
+  doc.addEventListener("pointerdown", press, opts);
+  doc.addEventListener("pointerup", release, opts);
+  doc.addEventListener("pointercancel", release, opts);
+  return () => {
+    doc.removeEventListener("pointerdown", press, opts);
+    doc.removeEventListener("pointerup", release, opts);
+    doc.removeEventListener("pointercancel", release, opts);
+    release();
+  };
+}
+
+// 共有シートにファイルを渡し、シートが閉じるまで待つ(共有したら "shared"。キャンセルなどは navigator.share のエラーで終わる)。
+// 共有シートを閉じても navigator.share が終わらない端末の報告がある。シートが開いている間はページに触れられないので、
+// ページに触れたらシートは閉じたとみなして "touched" で終える
+function shareFileAndWait(file, doc, nav) {
+  return new Promise((resolve, reject) => {
+    let ended = false;
+    const end = (fn, value) => {
+      if (ended) return;
+      ended = true;
+      doc.removeEventListener("pointerdown", onTouch, true);
+      fn(value);
+    };
+    const onTouch = () => end(resolve, "touched");
+    doc.addEventListener("pointerdown", onTouch, true);
+    try {
+      nav.share({ files: [file] }).then(() => end(resolve, "shared"), (e) => end(reject, e));
+    } catch (e) {
+      end(reject, e);
+    }
+  });
+}
+
 const fmtRecTime = (sec) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
 const fmtRecDate = (ts) => {
   const d = new Date(ts);
@@ -732,6 +781,7 @@ export default function KaraokeApp() {
   const [recRepeat, setRecRepeat] = useState(false); // リピート(連続ONなら全体ループ、OFFなら1本ループ)
   const [recShuffle, setRecShuffle] = useState(false); // ランダム(連続再生の順番をランダムにする)
   const [confirmTake, setConfirmTake] = useState(null); // テイク削除の2段階確認
+  const [exportingId, setExportingId] = useState(null); // 書き出し中のテイクid(保存ボタンを「作成中…」にする)
   const [artistSearch, setArtistSearch] = useState(null); // null | "loading" | {results} | {error}
   const [newTag, setNewTag] = useState(null); // null=非表示 / 文字列=タグ追加入力中
   const [sheetDrag, setSheetDrag] = useState(0); // 編集シートのスワイプ追従量(px)(id)
@@ -751,6 +801,7 @@ export default function KaraokeApp() {
   const onTakeEndedRef = useRef(null); // 再生終了時の挙動(毎レンダー更新して最新のソート順・モードを参照)
   const lastPlayPosRef = useRef(0); // 直前に見た再生位置(秒)。loop で曲の頭に戻った瞬間を見つけるのに使う
   const mediaActionsRef = useRef(null); // ロック画面の操作から呼ぶ処理(毎レンダー更新)
+  const exportingRef = useRef(null); // 書き出し中のテイクid(二重に押されたときの判定用。stateより先に変わる)
   const sheetStartRef = useRef(null); // スワイプ開始Y座標
 
   const buildMarkdown = () => {
@@ -1715,6 +1766,8 @@ export default function KaraokeApp() {
       try { ms.setActionHandler(action, null); } catch (e) { /* 未対応 */ }
     });
   }, []);
+  // ボタンを押した瞬間に色を変える(installPressFeedback)
+  useEffect(() => installPressFeedback(document), []);
   useEffect(() => {
     const ms = typeof navigator !== "undefined" ? navigator.mediaSession : null;
     if (!ms) return;
@@ -1779,8 +1832,12 @@ export default function KaraokeApp() {
     setConfirmTake(null);
   };
 
-  // 録音1本を端末のファイルとして書き出す(iOSは共有シート→「ファイルに保存」。非対応環境はダウンロード)
+  // 録音1本を端末のファイルとして書き出す(iOSは共有シート→「ファイルに保存」。非対応環境はダウンロード)。
+  // ファイルを作って共有シートが閉じるまでは、保存ボタンを「作成中…」にしてテイクの下に「ファイルを作成しています…」を出す
   const exportTake = async (t) => {
+    if (exportingRef.current) return; // 作成中・共有シートを開いている間は受け付けない(共有の二重呼び出しはエラーになる)
+    exportingRef.current = t.id;
+    setExportingId(t.id);
     try {
       // 片側だけに音が入ったステレオ録音は、再生と同じ1chのWAVを書き出す(変換済みならそれを使う。元の録音は変更しない)
       let blob = null;
@@ -1800,7 +1857,7 @@ export default function KaraokeApp() {
       const file = new File([blob], name, { type: mime || "application/octet-stream" });
       if (typeof navigator !== "undefined" && typeof navigator.canShare === "function" && navigator.canShare({ files: [file] })) {
         try {
-          await navigator.share({ files: [file] });
+          await shareFileAndWait(file, document, navigator);
           return;
         } catch (e) {
           if (e && e.name === "AbortError") return;
@@ -1816,6 +1873,9 @@ export default function KaraokeApp() {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) {
       setRecError("録音の書き出しに失敗しました。");
+    } finally {
+      exportingRef.current = null;
+      setExportingId(null);
     }
   };
 
@@ -1889,6 +1949,14 @@ export default function KaraokeApp() {
         /* iOSは16px未満の入力欄にフォーカスすると画面が自動ズームされるため強制16px */
         input, textarea, select { font-size: 16px !important; }
         input:focus, textarea:focus, select:focus, button:focus-visible { outline: 2px solid ${C.cyan}; outline-offset: 1px; }
+        /* 押した瞬間のボタンの色(installPressFeedback が付ける data-pressed)。背景の上に文字色を薄く重ね、離したら少しかけて戻す。
+           color-mix を使えない端末は灰色を重ねる */
+        button { transition: box-shadow .2s ease-out; }
+        button[data-pressed] {
+          transition: none;
+          box-shadow: inset 0 0 0 999px rgba(127,127,127,.25) !important;
+          box-shadow: inset 0 0 0 999px color-mix(in srgb, currentColor 24%, transparent) !important;
+        }
         @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
       `}</style>
 
@@ -2374,6 +2442,9 @@ export default function KaraokeApp() {
                       <div style={{ fontSize: 12, color: C.muted, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {t.songKey ? (t.artist || "アーティスト未登録") : "—"}・{fmtRecDate(t.createdAt)}・{fmtRecTime(t.duration || 0)}
                       </div>
+                      {exportingId === t.id && (
+                        <div role="status" style={{ fontSize: 12, color: C.cyan, marginTop: 2 }}>ファイルを作成しています…</div>
+                      )}
                     </div>
                     {!t.songKey && (
                       <button
@@ -2391,13 +2462,19 @@ export default function KaraokeApp() {
                     )}
                     <button
                       onClick={() => exportTake(t)}
-                      aria-label="録音を保存"
+                      disabled={exportingId !== null}
+                      aria-label={exportingId === t.id ? "ファイルを作成中" : "録音を保存"}
                       style={{
-                        padding: "7px 10px", borderRadius: 10, cursor: "pointer", flexShrink: 0, fontSize: 12,
-                        border: `1px solid ${C.cyan}`, background: "transparent", color: C.cyan, whiteSpace: "nowrap",
+                        padding: "7px 10px", borderRadius: 10, flexShrink: 0, fontSize: 12, whiteSpace: "nowrap",
+                        border: `1px solid ${C.cyan}`,
+                        background: exportingId === t.id ? C.cyan : "transparent",
+                        color: exportingId === t.id ? C.bg : C.cyan,
+                        fontWeight: exportingId === t.id ? 700 : 400,
+                        opacity: exportingId !== null && exportingId !== t.id ? 0.4 : 1,
+                        cursor: exportingId !== null ? "default" : "pointer",
                       }}
                     >
-                      保存
+                      {exportingId === t.id ? "作成中…" : "保存"}
                     </button>
                     <button
                       onClick={() => (confirmTake === t.id ? deleteTake(t) : setConfirmTake(t.id))}
@@ -3372,13 +3449,19 @@ export default function KaraokeApp() {
                         <span style={{ color: C.muted, flexShrink: 0 }}>{fmtRecSize(t.size || 0)}</span>
                         <button
                           onClick={() => exportTake(t)}
-                          aria-label="録音を保存"
+                          disabled={exportingId !== null}
+                          aria-label={exportingId === t.id ? "ファイルを作成中" : "録音を保存"}
                           style={{
-                            padding: "6px 10px", borderRadius: 10, cursor: "pointer", flexShrink: 0, fontSize: 12,
-                            border: `1px solid ${C.cyan}`, background: "transparent", color: C.cyan,
+                            padding: "6px 10px", borderRadius: 10, flexShrink: 0, fontSize: 12, whiteSpace: "nowrap",
+                            border: `1px solid ${C.cyan}`,
+                            background: exportingId === t.id ? C.cyan : "transparent",
+                            color: exportingId === t.id ? C.bg : C.cyan,
+                            fontWeight: exportingId === t.id ? 700 : 400,
+                            opacity: exportingId !== null && exportingId !== t.id ? 0.4 : 1,
+                            cursor: exportingId !== null ? "default" : "pointer",
                           }}
                         >
-                          保存
+                          {exportingId === t.id ? "作成中…" : "保存"}
                         </button>
                         <button
                           onClick={() => (confirmTake === t.id ? deleteTake(t) : setConfirmTake(t.id))}
@@ -3393,6 +3476,9 @@ export default function KaraokeApp() {
                           {confirmTake === t.id ? "本当に?" : "削除"}
                         </button>
                       </div>
+                      {exportingId === t.id && (
+                        <p role="status" style={{ margin: "6px 0 0", fontSize: 12, color: C.cyan }}>ファイルを作成しています…</p>
+                      )}
                       <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8 }}>
                         <input
                           value={t.score || ""}
